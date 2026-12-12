@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accio"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "accio-claude",
  "accio-codex",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "accio-claude"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "accio-provider",
  "anyhow",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "accio-codex"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "accio-provider",
  "anyhow",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "accio-custom"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "accio-provider",
  "anyhow",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "accio-gemini"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "accio-provider",
  "anyhow",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "accio-grok"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "accio-provider",
  "anyhow",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "accio-provider"
-version = "0.0.12"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
