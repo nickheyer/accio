@@ -1,5 +1,7 @@
 //! claude provider - each account keeps its credentials in one directory every claude process shares
 
+mod handoff;
+mod history;
 mod live;
 mod oauth;
 mod session;
@@ -10,8 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use accio_provider::{
-    contract, files, parse_usage, read_json, write_atomic, Backend, Job, Knob, Outcome, Provider,
-    Session, SessionState, Swap,
+    contract, files, parse_usage, read_json, write_atomic, Backend, History, Job, Knob, Outcome,
+    Past, Pickup, Provider, Session, SessionState, Swap,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -31,6 +33,7 @@ pub fn session_provider() -> Result<impl Provider> {
 
 struct Claude {
     home: PathBuf,
+    moved: bool,
     live: Slot,
     claude_json_path: PathBuf,
     settings_path: PathBuf,
@@ -61,6 +64,7 @@ impl Claude {
                 ),
             };
         Ok(Claude {
+            moved,
             live: Slot::live(&claude_dir, moved),
             claude_json_path,
             settings_path: claude_dir.join("settings.json"),
@@ -322,6 +326,65 @@ impl Backend for Claude {
             .collect()
     }
 
+    fn history(&self, profiles: &[(&str, &BTreeMap<String, String>)]) -> Option<History> {
+        Some(history::job(
+            self.home.clone(),
+            self.sessions.clone(),
+            self.stores.clone(),
+            history::known(profiles),
+        ))
+    }
+
+    fn live(&self) -> Result<std::process::Command> {
+        let mut command = std::process::Command::new("claude");
+        if !self.moved {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        }
+        // Mac claude code misses the settings pointer at startup
+        match self.pointer().filter(|_| cfg!(target_os = "macos")) {
+            Some(dir) => command.env(POINTER, dir),
+            None => command.env_remove(POINTER),
+        };
+        Ok(command)
+    }
+
+    fn pickup(
+        &self,
+        command: &mut std::process::Command,
+        dir: Option<&Path>,
+        past: &Past,
+        how: Pickup,
+    ) -> Result<()> {
+        let prompt = match how {
+            Pickup::Resume => {
+                let (cwd, project) = history::place(past)?;
+                let id = history::import(past, dir.unwrap_or(&self.home), &project)?;
+                if let Some(cwd) = cwd {
+                    command.current_dir(cwd);
+                }
+                command.arg("--resume").arg(id);
+                // A conversation still open elsewhere keeps its own transcript
+                if past.running {
+                    command.arg("--fork-session");
+                }
+                return Ok(());
+            }
+            Pickup::Reprompt => past.prompt.clone(),
+            Pickup::Handoff => handoff::compose(past)?,
+        };
+        // One argument tops out near 128 KB on linux
+        anyhow::ensure!(
+            prompt.len() <= 120_000,
+            "that prompt is {} KB, too long to hand over on a command line",
+            prompt.len() / 1000
+        );
+        if let Some(cwd) = history::origin(past) {
+            command.current_dir(cwd);
+        }
+        command.arg("--").arg(prompt);
+        Ok(())
+    }
+
     fn knobs(&self) -> Vec<Knob> {
         vec![
             Knob::new(
@@ -530,6 +593,7 @@ mod tests {
     fn claude(root: &Path) -> Claude {
         Claude {
             home: root.join("live"),
+            moved: true,
             live: Slot::live(&root.join("live"), true),
             claude_json_path: root.join("live/.claude.json"),
             settings_path: root.join("live/settings.json"),

@@ -1,5 +1,6 @@
 mod hold;
 mod launch;
+mod picker;
 mod tui;
 
 use std::collections::BTreeMap;
@@ -66,13 +67,14 @@ fn run() -> Result<()> {
     if wait.is_some()
         && matches!(
             command,
-            None | Some("list" | "remove" | "provider" | "help" | "-h" | "--help")
+            None | Some("list" | "remove" | "provider" | "help" | "-h" | "--help" | "-c" | "--continue")
         )
     {
         bail!("--now and --wait only go with a switch, add or configure");
     }
     match command {
-        None => tui::run(),
+        None => tui::run(false),
+        Some("-c" | "--continue") => tui::run(true),
         Some("list") => cmd_list(),
         Some("add") => cmd_add(args.get(1), args.get(2), wait),
         Some("configure") => cmd_configure(&args[1..], wait),
@@ -470,7 +472,9 @@ fn print_help() {
 
 usage:
   accio                                           open the TUI
+  accio -c                                        pick an account, then a past session to pick up on it
   accio <provider> [--profile NAME] [--] [ARGS...] launch a harness with session-only credentials
+  accio <provider> -c [--profile NAME]            the same, picking a past session up in it
   accio <your other account>                      make account the live account (provider/name if ambiguous)
   accio ... --wait turns|close                    switch, add or configure once live sessions end their turns or close
   accio ... --now                                 switch, add or configure without waiting on live sessions

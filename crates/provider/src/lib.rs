@@ -8,7 +8,7 @@ mod swap;
 mod usage;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Result};
@@ -71,6 +71,37 @@ pub struct Session {
     pub effect: String,
 }
 
+// A past conversation a harness can pick back up
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Past {
+    pub id: String,
+    pub path: PathBuf,
+    pub isolated: bool,
+    pub running: bool,
+    pub dir: String,
+    pub started: i64,
+    pub updated: i64,
+    pub title: String,
+    pub prompt: String,
+    pub latest: String,
+    pub credentials: Vec<String>,
+    pub context: u64,
+    pub model: String,
+    pub branch: String,
+    pub bytes: u64,
+}
+
+// What a picked conversation starts the harness with
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pickup {
+    Resume,
+    Reprompt,
+    Handoff,
+}
+
+// Runs off the main thread, hands over each conversation
+pub type History = Box<dyn FnOnce(&mut dyn FnMut(Past)) + Send>;
+
 pub struct Outcome {
     pub usage: std::result::Result<Usage, String>,
     // opaque provider state a fetch brought back, handed to absorb_fetch
@@ -95,6 +126,27 @@ pub trait Provider {
     // Build a child command using only a private, caller-owned directory.
     fn session(&self, _idx: usize, _dir: &Path) -> Result<Command> {
         bail!("'{}' does not support session launches", self.name())
+    }
+
+    // Past conversations from the live config and every session directory
+    fn history(&self) -> Option<History> {
+        None
+    }
+
+    // Harness command on the live login with nothing isolated
+    fn live(&self) -> Result<Command> {
+        bail!("'{}' cannot be launched on the live login", self.name())
+    }
+
+    // Aims a launch at a past conversation, live without dir
+    fn pickup(
+        &self,
+        _command: &mut Command,
+        _dir: Option<&Path>,
+        _past: &Past,
+        _how: Pickup,
+    ) -> Result<()> {
+        bail!("'{}' cannot pick past sessions back up", self.name())
     }
 
     // settings a configured profile can set instead of logging in

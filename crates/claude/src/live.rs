@@ -464,6 +464,7 @@ mod tests {
         fs::write(h.join("projects/-work/sess-1.jsonl"), lines.join("\n")).unwrap();
         let claude = crate::Claude {
             home: h.clone(),
+            moved: true,
             live: crate::store::Slot::live(&h, true),
             claude_json_path: h.join(".claude.json"),
             settings_path: h.join("settings.json"),

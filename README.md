@@ -3,7 +3,9 @@ EZ ai credentials/config switcheroo. No slop features, no dashboard, just accio 
 
 ```
   accio                                           open the TUI
+  accio -c                                        pick account and session to reopen
   accio <provider> [--profile NAME] [--] [args]   launch as session
+  accio <provider> -c [--profile NAME]            reopen past session with specific provider and account
   accio <your other account>                      set live account
   accio ... --wait turns|close                    switch, add or configure once live sessions end their turns or close
   accio ... --now                                 switch, add or configure without waiting on live sessions

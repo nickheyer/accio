@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use accio_custom::{Definition, Draft, Preset, Registry};
 use accio_provider::{
     common_prefix, contract, humanize_until, label, local_stamp, read_json, sanitize_name,
-    write_atomic, Account, Fetch, Knob, Metric, MetricValue, Outcome, Provider, Scale, Session,
-    Until, Usage,
+    write_atomic, Account, Fetch, Knob, Metric, MetricValue, Outcome, Past, Pickup, Provider,
+    Scale, Session, Until, Usage,
 };
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -18,8 +18,9 @@ use ratatui::{prelude::*, widgets::*, DefaultTerminal};
 use serde_json::{json, Map, Value};
 
 use crate::hold::{self, Hold, Wait};
+use crate::picker::{self, Picker, Sort};
 
-const BAR: Color = Color::Cyan;
+pub(crate) const BAR: Color = Color::Cyan;
 const SCROLL_STEP: usize = 5;
 const POLL: Duration = Duration::from_secs(1);
 
@@ -48,6 +49,20 @@ enum Mode {
     Metrics(usize),
     Providers(usize),
     Sessions(Preview),
+    Pick(Picker),
+}
+
+// What a switch leads straight into once it lands
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Follow {
+    Sessions,
+    Launch,
+}
+
+// A past session and how the launch picks it up
+pub struct Pick {
+    pub past: Box<Past>,
+    pub how: Pickup,
 }
 
 // A change to the login every plain session of a provider runs on
@@ -144,6 +159,7 @@ struct Prefs {
     // Metric paths each provider shows as account columns, none saved means the default set
     columns: BTreeMap<String, Vec<Vec<String>>>,
     hide_info: bool,
+    sessions: Option<(Sort, bool)>,
 }
 
 // A metric path stored as an array of its segments
@@ -187,6 +203,10 @@ impl Prefs {
             }
         }
         prefs.hide_info = v.get("info").and_then(Value::as_bool) == Some(false);
+        prefs.sessions = v.get("sessions").and_then(|s| {
+            let sort = Sort::named(s.get("sort")?.as_str()?)?;
+            Some((sort, s.get("descending")?.as_bool()?))
+        });
         prefs
     }
 
@@ -211,6 +231,9 @@ impl Prefs {
                 "sort": sort,
                 "columns": self.columns,
                 "info": !self.hide_info,
+                "sessions": self.sessions.map(|(sort, descending)| {
+                    json!({ "sort": sort.name(), "descending": descending })
+                }),
             }))?
             .as_bytes(),
         )
@@ -478,22 +501,36 @@ enum Action {
     None,
     Quit,
     Add(usize, Option<String>),
-    Launch(usize),
+    Launch(usize, Option<Pick>),
 }
 
-pub fn run() -> Result<()> {
+// Continuing opens past sessions once an account is chosen
+pub fn run(continuing: bool) -> Result<()> {
     let providers = crate::providers()?;
     let prefs = prefs_path()?;
     let registry_dir = accio_custom::dir()?;
+    let mut app = App::new(providers, prefs, registry_dir);
+    app.continuing = continuing;
+    if continuing {
+        app.status = "Choose an account, its past sessions open next".into();
+    }
     let mut terminal = ratatui::init();
-    let result = App::new(providers, prefs, registry_dir)
-        .run(&mut terminal)
-        .map(|_| ());
+    let result = app.run(&mut terminal);
     ratatui::restore();
-    result
+    match result? {
+        Some((tab, _, pick)) => crate::launch::live(&*app.providers[tab], pick),
+        None => Ok(()),
+    }
 }
 
-pub fn pick_session(provider: Box<dyn Provider>) -> Result<Option<(Box<dyn Provider>, usize)>> {
+type Picked = (Box<dyn Provider>, usize, Option<Pick>);
+
+// A given account skips straight to its sessions
+pub fn pick_session(
+    provider: Box<dyn Provider>,
+    continuing: bool,
+    account: Option<usize>,
+) -> Result<Option<Picked>> {
     anyhow::ensure!(
         !provider.accounts().is_empty(),
         "no saved {} profiles - run `accio add {}` or `accio configure {}` first",
@@ -509,11 +546,20 @@ pub fn pick_session(provider: Box<dyn Provider>) -> Result<Option<(Box<dyn Provi
     );
     let mut app = App::new(vec![provider], prefs_path()?, accio_custom::dir()?);
     app.session_picker = true;
-    app.status = "Choose a profile for this session".into();
+    app.continuing = continuing;
+    app.status = if continuing {
+        "Choose a profile, then the session to pick up".into()
+    } else {
+        "Choose a profile for this session".into()
+    };
+    if let Some(idx) = account {
+        app.selected[0] = idx;
+        app.open_picker(0, idx);
+    }
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal);
     ratatui::restore();
-    Ok(result?.map(|idx| (app.providers.remove(0), idx)))
+    Ok(result?.map(|(_, idx, pick)| (app.providers.remove(0), idx, pick)))
 }
 
 struct App {
@@ -537,6 +583,9 @@ struct App {
     generation: usize,
     held: Option<Held>,
     polled: Instant,
+    continuing: bool,
+    // Account whose pending switch leads into something more
+    follow: Option<(usize, String, Follow)>,
 }
 
 impl App {
@@ -562,6 +611,8 @@ impl App {
             generation: 0,
             held: None,
             polled: Instant::now(),
+            continuing: false,
+            follow: None,
         }
     }
 
@@ -610,12 +661,14 @@ impl App {
         self.fetch_all();
     }
 
-    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<Option<usize>> {
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<Option<(usize, usize, Option<Pick>)>> {
         self.fetch_all();
         loop {
             self.drain_fetches();
-            let due = self.tick();
-            self.act(due, terminal);
+            match self.tick() {
+                Action::Launch(idx, pick) => return Ok(Some((self.tab, idx, pick))),
+                due => self.act(due, terminal),
+            }
             terminal.draw(|f| self.render(f))?;
             if !event::poll(Duration::from_millis(150))? {
                 continue;
@@ -627,7 +680,7 @@ impl App {
             };
             match self.on_key(key)? {
                 Action::Quit => return Ok(None),
-                Action::Launch(idx) => return Ok(Some(idx)),
+                Action::Launch(idx, pick) => return Ok(Some((self.tab, idx, pick))),
                 action => self.act(action, terminal),
             }
         }
@@ -794,20 +847,79 @@ impl App {
         match change {
             Change::Login(name) => return Action::Add(tab, name),
             Change::Switch(name) => {
+                let follow = self.follow.take().filter(|(t, n, _)| *t == tab && *n == name);
+                // Only the tab in view with nothing open follows through
+                let ready = tab == self.tab && matches!(self.mode, Mode::Normal);
                 let p = &mut self.providers[tab];
                 let idx = p.accounts().iter().position(|a| a.name == name);
+                let mut switched = None;
                 self.status = match idx.map(|idx| (idx, p.activate(idx))) {
                     Some((idx, Ok(()))) => {
                         self.selected[tab] = p.active().unwrap_or(idx);
+                        switched = Some(self.selected[tab]);
                         format!("switched to '{name}'")
                     }
                     Some((_, Err(e))) => format!("switch failed: {e:#}"),
                     None => format!("switch failed: no account named '{name}'"),
                 };
+                match (switched, follow.map(|f| f.2)) {
+                    (Some(idx), Some(Follow::Sessions)) if ready => self.open_picker(tab, idx),
+                    (Some(idx), Some(Follow::Launch)) if ready => {
+                        return Action::Launch(idx, None);
+                    }
+                    (Some(_), Some(Follow::Sessions)) => self.status += ", c opens its sessions",
+                    (Some(_), Some(Follow::Launch)) => self.status += ", C opens it",
+                    _ => {}
+                }
             }
             Change::Edit { name, values } => self.configure(tab, Some(&name), &values),
         }
         Action::None
+    }
+
+    // Past sessions of a tab, launched on the given account
+    fn open_picker(&mut self, tab: usize, account: usize) {
+        let (sort, descending) = self.prefs.sessions.unwrap_or((Sort::Latest, true));
+        match self.providers[tab].history() {
+            Some(job) => self.mode = Mode::Pick(Picker::open(account, job, sort, descending)),
+            None => {
+                self.status = format!(
+                    "accio cannot read {} sessions yet",
+                    self.providers[tab].name()
+                );
+            }
+        }
+    }
+
+    // Past sessions or a fresh launch on the focused account
+    fn lead_into(&mut self, follow: Follow) -> Action {
+        let tab = self.tab;
+        let sel = self.selected[tab];
+        let p = &self.providers[tab];
+        let Some(name) = p.accounts().get(sel).map(|a| a.name.clone()) else {
+            return Action::None;
+        };
+        let able = match follow {
+            Follow::Sessions => p.history().is_some(),
+            Follow::Launch => match p.live() {
+                Ok(_) => true,
+                Err(e) => {
+                    self.status = format!("{e:#}");
+                    return Action::None;
+                }
+            },
+        };
+        if self.session_picker || p.active() == Some(sel) || !able {
+            return match follow {
+                Follow::Sessions => {
+                    self.open_picker(tab, sel);
+                    Action::None
+                }
+                Follow::Launch => Action::Launch(sel, None),
+            };
+        }
+        self.follow = Some((tab, name.clone(), follow));
+        self.propose(Change::Switch(name))
     }
 
     // Stores a configured profile and lands the selection on it
@@ -840,6 +952,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.status = format!("{} cancelled", preview.change.words());
                 self.mode = Mode::Normal;
+                self.follow = None;
             }
             KeyCode::Up | KeyCode::Char('k') => preview.cursor = preview.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => preview.cursor = (preview.cursor + 1).min(last),
@@ -866,9 +979,25 @@ impl App {
         if let Mode::Sessions(_) = self.mode {
             return Ok(self.on_key_sessions(key));
         }
+        if let Mode::Pick(picker) = &mut self.mode {
+            let outcome = picker.on_key(key);
+            let (account, sorting) = (picker.account, picker.sorting());
+            match outcome {
+                picker::Outcome::Stay => {}
+                picker::Outcome::Sorted => {
+                    self.prefs.sessions = Some(sorting);
+                    self.save_prefs();
+                }
+                picker::Outcome::Close => self.mode = Mode::Normal,
+                picker::Outcome::Pick(past, how) => {
+                    return Ok(Action::Launch(account, Some(Pick { past, how })));
+                }
+            }
+            return Ok(Action::None);
+        }
         match &mut self.mode {
             Mode::Normal => return self.on_key_normal(key),
-            Mode::Metrics(_) | Mode::Providers(_) | Mode::Sessions(_) => {}
+            Mode::Metrics(_) | Mode::Providers(_) | Mode::Sessions(_) | Mode::Pick(_) => {}
             Mode::ConfirmQuit => {
                 self.mode = Mode::Normal;
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
@@ -1151,6 +1280,7 @@ impl App {
             KeyCode::Char('x') => {
                 if let Some(held) = self.held.take() {
                     self.status = format!("{} dropped", held.change.words());
+                    self.follow = None;
                 }
             }
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
@@ -1172,9 +1302,13 @@ impl App {
                     return Ok(Action::None);
                 }
                 let sel = self.selected[self.tab];
-                if self.session_picker {
-                    return Ok(Action::Launch(sel));
+                if self.continuing && self.providers[self.tab].history().is_some() {
+                    return Ok(self.lead_into(Follow::Sessions));
                 }
+                if self.session_picker {
+                    return Ok(Action::Launch(sel, None));
+                }
+                self.follow = None;
                 let name = self.providers[self.tab]
                     .accounts()
                     .get(sel)
@@ -1185,6 +1319,10 @@ impl App {
                 } else {
                     return Ok(self.propose(Change::Switch(name)));
                 }
+            }
+            KeyCode::Char('c') if n > 0 => return Ok(self.lead_into(Follow::Sessions)),
+            KeyCode::Char('C') if n > 0 && !self.session_picker => {
+                return Ok(self.lead_into(Follow::Launch));
             }
             KeyCode::Char('s') => {
                 let entries = self.picker_entries(self.tab);
@@ -1606,6 +1744,9 @@ impl App {
     }
 
     fn drain_fetches(&mut self) {
+        if let Mode::Pick(picker) = &mut self.mode {
+            picker.drain();
+        }
         while let Ok(msg) = self.rx.try_recv() {
             if msg.generation != self.generation {
                 continue;
@@ -1668,6 +1809,19 @@ impl App {
                 self.render_providers(f, self.providers_cursor());
             }
             Mode::Sessions(preview) => self.render_sessions(f, preview),
+            Mode::Pick(picker) => {
+                let p = &self.providers[self.tab];
+                let account = p.accounts().get(picker.account).map(|a| a.name.clone());
+                let how = if self.session_picker { "isolated" } else { "on the live login" };
+                picker.render(
+                    f,
+                    &format!(
+                        "{} sessions, opening {how} as '{}'",
+                        p.name(),
+                        account.unwrap_or_default()
+                    ),
+                );
+            }
             _ => {}
         }
     }
@@ -2480,9 +2634,9 @@ impl App {
 
     fn help(&self) -> &'static str {
         if self.session_picker {
-            "↑/↓ select · enter launch session · s metrics · S flip · [/] sort column · i info · r refresh · q/esc cancel"
+            "↑/↓ select · enter launch session, c past sessions · s metrics · S flip · [/] sort column · i info · r refresh · q/esc cancel"
         } else {
-            "←/→ provider · ↑/↓ select · enter switch · s metrics · S flip · [/] sort column · i info · a add · e edit · d delete · p providers · r refresh · q quit"
+            "←/→ provider · ↑/↓ select · enter switch, c past sessions, C switch and open · s metrics · S flip · [/] sort column · i info · a add · e edit · d delete · p providers · r refresh · q quit"
         }
     }
 
@@ -3200,7 +3354,7 @@ fn render_info(f: &mut Frame, area: Rect, info: &[(String, String)], lead: usize
     );
 }
 
-fn panel(title: String) -> Block<'static> {
+pub(crate) fn panel(title: String) -> Block<'static> {
     Block::bordered()
         .border_style(Style::new().dark_gray())
         .padding(Padding::horizontal(1))
@@ -3231,7 +3385,7 @@ fn bar_style(v: &MetricValue) -> Style {
 }
 
 // Bar filled to 8ths of cell
-fn meter(fill: f64, width: usize, style: Style) -> Vec<Span<'static>> {
+pub(crate) fn meter(fill: f64, width: usize, style: Style) -> Vec<Span<'static>> {
     const PARTIAL: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let eighths = (fill.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
     let full = (eighths / 8).min(width);
@@ -3252,7 +3406,7 @@ fn meter(fill: f64, width: usize, style: Style) -> Vec<Span<'static>> {
     spans
 }
 
-fn pad(s: &str, width: usize) -> String {
+pub(crate) fn pad(s: &str, width: usize) -> String {
     let s = clip(s, width);
     format!("{s:<width$}")
 }
@@ -3274,7 +3428,7 @@ fn pad_label(s: &str, width: usize) -> String {
     format!("{clipped:<width$}")
 }
 
-fn clip(s: &str, width: usize) -> String {
+pub(crate) fn clip(s: &str, width: usize) -> String {
     if s.chars().count() <= width {
         return s.to_string();
     }
@@ -3681,7 +3835,7 @@ mod tests {
             assert!(matches!(press(&mut app, code), Action::None));
             assert!(matches!(app.mode, Mode::Normal));
         }
-        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Launch(0)));
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Launch(0, None)));
         for code in [KeyCode::Esc, KeyCode::Char('q')] {
             assert!(matches!(press(&mut app, code), Action::Quit));
         }
@@ -4342,6 +4496,138 @@ mod tests {
         fn session_states(&self) -> Vec<SessionState> {
             self.states.borrow().clone()
         }
+        fn live(&self) -> Result<std::process::Command> {
+            Ok(std::process::Command::new("true"))
+        }
+        fn history(&self) -> Option<accio_provider::History> {
+            Some(Box::new(|sink| {
+                for (id, prompt) in [("s1", "first thing asked"), ("s2", "second thing asked")] {
+                    sink(Past {
+                        id: id.to_string(),
+                        path: format!("/t/{id}.jsonl").into(),
+                        prompt: prompt.to_string(),
+                        credentials: vec!["a".to_string()],
+                        updated: if id == "s1" { 200 } else { 100 },
+                        ..Past::default()
+                    });
+                }
+            }))
+        }
+    }
+
+    // Waits until the picker holds every row
+    fn settle(app: &mut App) {
+        for _ in 0..400 {
+            app.drain_fetches();
+            match &app.mode {
+                Mode::Pick(picker) if picker.loading() => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => return,
+            }
+        }
+        panic!("the session list never finished reading");
+    }
+
+    #[test]
+    fn c_lists_past_sessions_switching_to_the_focused_account_first() {
+        let (mut app, states, log) = live("pick", Vec::new());
+        press(&mut app, KeyCode::Char('c'));
+        assert!(log.borrow().is_empty(), "the active account needs no switch");
+        settle(&mut app);
+        let shown = screen(&app, 140, 24);
+        println!("{shown}");
+        assert!(shown.contains("live sessions, opening on the live login as 'a'"));
+        assert!(shown.contains("first thing asked"));
+        assert!(shown.contains("2 of 2 sessions, by latest descending"));
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.prefs.sessions, Some((Sort::Started, true)));
+        assert_eq!(Prefs::load(&scratch("pick")).sessions, Some((Sort::Started, true)));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(*log.borrow(), ["activate 1"]);
+        settle(&mut app);
+        press(&mut app, KeyCode::Down);
+        match press(&mut app, KeyCode::Char('s')) {
+            Action::Launch(1, Some(pick)) => {
+                assert_eq!((pick.past.id.as_str(), pick.how), ("s2", Pickup::Handoff));
+            }
+            _ => panic!("a picked session launches on the switched account"),
+        }
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::Launch(1, Some(_))));
+
+        press(&mut app, KeyCode::Esc);
+        states.borrow_mut().push(state("1", true));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('c'));
+        assert!(matches!(app.mode, Mode::Sessions(_)), "live sessions are previewed first");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.follow.is_none());
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.held.is_some() && matches!(app.mode, Mode::Normal));
+        states.borrow_mut()[0].mid_turn = false;
+        app.poll();
+        assert_eq!(log.borrow().last().unwrap(), "activate 0");
+        assert!(matches!(app.mode, Mode::Pick(_)), "the sessions open once the switch lands");
+        let _ = fs::remove_file(scratch("pick"));
+    }
+
+    #[test]
+    fn capital_c_switches_to_the_focused_account_and_launches_on_the_live_login() {
+        let (mut app, states, log) = live("open", Vec::new());
+        assert!(matches!(press(&mut app, KeyCode::Char('C')), Action::Launch(0, None)));
+        assert!(log.borrow().is_empty());
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(press(&mut app, KeyCode::Char('C')), Action::Launch(1, None)));
+        assert_eq!(*log.borrow(), ["activate 1"]);
+
+        states.borrow_mut().push(state("1", true));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('C'));
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::None), "held behind a turn");
+        states.borrow_mut()[0].mid_turn = false;
+        assert!(matches!(app.poll(), Action::Launch(0, None)));
+
+        let mut bare = App::new(
+            vec![Box::new(Named("zed".into(), true))],
+            scratch("open-bare"),
+            no_registry(),
+        );
+        assert!(matches!(press(&mut bare, KeyCode::Char('C')), Action::None));
+        let mut fake = App::new(
+            vec![Box::new(Fake(vec!["work", "home"]))],
+            scratch("open-fake"),
+            no_registry(),
+        );
+        press(&mut fake, KeyCode::Down);
+        assert!(matches!(press(&mut fake, KeyCode::Char('C')), Action::None));
+        assert_eq!(fake.status, "'fake' cannot be launched on the live login");
+    }
+
+    #[test]
+    fn continuing_turns_enter_into_the_session_list_where_a_provider_has_one() {
+        let (mut app, _, log) = live("continue", Vec::new());
+        app.continuing = true;
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(press(&mut app, KeyCode::Enter), Action::None));
+        assert_eq!(*log.borrow(), ["activate 1"]);
+        assert!(matches!(&app.mode, Mode::Pick(picker) if picker.account == 1));
+
+        let mut bare = App::new(
+            vec![Box::new(Fake(vec!["work"]))],
+            scratch("continue-bare"),
+            no_registry(),
+        );
+        bare.session_picker = true;
+        bare.continuing = true;
+        press(&mut bare, KeyCode::Char('c'));
+        assert!(matches!(bare.mode, Mode::Normal));
+        assert_eq!(bare.status, "accio cannot read fake sessions yet");
+        assert!(matches!(press(&mut bare, KeyCode::Enter), Action::Launch(0, None)));
     }
 
     fn state(id: &str, mid_turn: bool) -> SessionState {

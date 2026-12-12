@@ -9,7 +9,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::fsutil::{contract, read_json, sanitize_name, write_atomic};
-use crate::{overlay, Account, Fetch, Job, Knob, Provider, Session, SessionState};
+use crate::{
+    overlay, Account, Fetch, History, Job, Knob, Past, Pickup, Provider, Session, SessionState,
+};
 
 // the parts of a provider that are actually its own
 pub trait Backend {
@@ -55,6 +57,25 @@ pub trait Backend {
 
     fn session_states(&self) -> Vec<SessionState> {
         Vec::new()
+    }
+
+    // Profiles let each conversation name the credential it ran on
+    fn history(&self, _profiles: &[(&str, &BTreeMap<String, String>)]) -> Option<History> {
+        None
+    }
+
+    fn live(&self) -> Result<Command> {
+        bail!("'{}' cannot be launched on the live login", self.name())
+    }
+
+    fn pickup(
+        &self,
+        _command: &mut Command,
+        _dir: Option<&Path>,
+        _past: &Past,
+        _how: Pickup,
+    ) -> Result<()> {
+        bail!("'{}' cannot pick past sessions back up", self.name())
     }
 
     // settings a configured profile exposes
@@ -718,6 +739,29 @@ impl<B: Backend> Provider for Swap<B> {
 
     fn session_states(&self) -> Vec<SessionState> {
         self.backend.session_states()
+    }
+
+    fn history(&self) -> Option<History> {
+        let profiles: Vec<(&str, &BTreeMap<String, String>)> = self
+            .profiles
+            .iter()
+            .map(|p| (p.name.as_str(), &p.files))
+            .collect();
+        self.backend.history(&profiles)
+    }
+
+    fn live(&self) -> Result<Command> {
+        self.backend.live()
+    }
+
+    fn pickup(
+        &self,
+        command: &mut Command,
+        dir: Option<&Path>,
+        past: &Past,
+        how: Pickup,
+    ) -> Result<()> {
+        self.backend.pickup(command, dir, past, how)
     }
 
     fn info(&self) -> Vec<(String, String)> {

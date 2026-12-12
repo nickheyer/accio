@@ -8,6 +8,22 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+const MARKER: &str = "accio-session.json";
+
+// Records which profile a session directory was prepared for
+pub fn mark(dir: &Path, profile: &str) -> Result<()> {
+    let body = json!({ "profile": profile }).to_string();
+    crate::fsutil::write_atomic(&dir.join(MARKER), body.as_bytes())
+}
+
+pub fn marked(dir: &Path) -> Option<String> {
+    crate::fsutil::read_json(&dir.join(MARKER))?
+        .get("profile")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn config_dir(variable: &str, default: &str) -> PathBuf {
     relocated(variable).unwrap_or_else(|| crate::fsutil::expand(default))
 }
